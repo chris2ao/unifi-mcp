@@ -12,17 +12,17 @@ Loaders register tools by group, for example `load_network_tools(groups=["core"]
 
 | Product | Group | Tools | Tier 1 | Tier 2 |
 |---|---|---:|---:|---:|
-| Network | core | 80 | 57 | 23 |
+| Network | core | 83 | 58 | 25 |
 | Network | insights | 22 | 22 | 0 |
 | Network | security | 69 | 26 | 43 |
-| **Network** | **all** | **171** | **105** | **66** |
+| **Network** | **all** | **174** | **106** | **68** |
 | Protect | cameras | 23 | 18 | 5 |
 | Protect | devices | 8 | 5 | 3 |
 | Protect | security | 9 | 2 | 7 |
 | **Protect** | **all** | **40** | **25** | **15** |
 | Site Manager (cloud) | cloud | 9 | 9 | 0 |
 | **Site Manager (cloud)** | **all** | **9** | **9** | **0** |
-| **Total** | | **220** | **139** | **81** |
+| **Total** | | **223** | **140** | **83** |
 
 ## Network
 
@@ -35,6 +35,9 @@ Loaded by `load_network_tools`.
 | `list_backups` | 1 | List all available controller backups. |
 | `create_backup` | 1 | Create a new controller backup. Tier 1 (non-destructive read/export). |
 | `restore_backup` | 2 | Restore a controller backup. Requires confirm=True after previewing. |
+| `list_fixed_ip_clients` | 1 | List every client with an active fixed-IP (DHCP) reservation, sorted by address. |
+| `set_client_fixed_ip` | 2 | Set or clear a client's fixed-IP (DHCP) reservation. Requires confirm=True after previewing. |
+| `forget_client` | 2 | Forget offline clients: delete their known-client records. Irreversible; requires confirm=True after previewing. |
 | `list_clients` | 1 | List all currently connected (active) clients. |
 | `get_client` | 1 | Get details for a specific client by MAC address. |
 | `block_client` | 2 | Block a client from the network. Requires confirm=True after previewing. |
