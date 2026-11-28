@@ -203,9 +203,9 @@ Use to recover a hung camera, AP or other PoE device. `device` is the switch's I
 
 ---
 
-## Clients (12 tools)
+## Clients (15 tools)
 
-Module: `tools/network/clients.py`
+Modules: `tools/network/clients.py`; the reservation and forget tools are in `tools/network/client_reservations.py`
 
 ### list_clients
 
@@ -292,6 +292,30 @@ Revoke a guest's access and disconnect the client.
 - **Parameters:** `client_ref: str`, `confirm: bool = False`
 - **Behavior:** when the guest is not authorized it returns `executed: false` with an explanatory message instead of a preview.
 - **Returns:** `dict`
+
+### list_fixed_ip_clients
+
+List clients with an active fixed-IP (DHCP) reservation, sorted by address.
+
+- **Parameters:** None
+- **Returns:** `list[dict]` with keys: id, mac, hostname, name, fixed_ip, network (the LAN whose subnet holds the address), online, local_dns_record (empty unless enabled), last_seen
+- **Behavior:** only records with `use_fixedip` true are listed. The controller keeps the old `fixed_ip` after a reservation is turned off, so those records are left out.
+
+### set_client_fixed_ip **(Tier 2)**
+
+Set or clear a client's fixed-IP reservation.
+
+- **Parameters:** `mac: str` (online or offline client), `fixed_ip: str | None` (IPv4 address, or null to clear), `confirm: bool = False`
+- **Behavior:** the address must be inside the LAN the client last connected on, and not its network, broadcast or gateway address. An address held by another active reservation is refused. Sends a partial `PUT rest/user/{id}` with `use_fixedip` (and `fixed_ip` when setting). The preview shows `before`, `after`, `network` and an `impact` line (lease timing for online clients, and any local DNS record that points at a released address). Returns `executed: false` when there is nothing to change. Confirm returns `CONFLICT` if the record changed after the preview.
+- **Returns:** `dict` (`executed`, `action`, `mac`, `response`, `saved`, `verified`, and `mismatches` when the console saved something else)
+
+### forget_client **(Tier 2)**
+
+Forget offline clients: delete their known-client records.
+
+- **Parameters:** `macs: list[str] | str` (1 to 20 MACs), `confirm: bool = False`
+- **Behavior:** every MAC must be a known client and none may be online; otherwise nothing is sent. Sends one `cmd/stamgr` request `{"cmd": "forget-sta", "macs": [...]}`. Forgetting removes the client's name, notes, fixed-IP reservation and history, and cannot be undone. The console answers `rc: ok` whether or not it removed anything, so the records are read back, with a short settle wait while the console purges them. Confirm returns `CONFLICT` if a record changed after the preview.
+- **Returns:** `dict` (`executed`, `action`, `macs`, `response`, `remaining`, `verified`)
 
 ---
 

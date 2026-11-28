@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-11-28
+
+Fixed-IP (DHCP) reservations and forgetting clients, so a retired or rebuilt device can be cleaned off the console through MCP instead of the UniFi UI or raw REST calls. Network goes from 171 tools to 174 (231 in total with everything loaded).
+
+### Added
+
+- `list_fixed_ip_clients` (group `core`, module `client_reservations`, Tier 1): every client with an active reservation, sorted by address, with the LAN whose subnet holds the address, whether the client is online, and any enabled local DNS record. Client reads did not show reservations before.
+- `set_client_fixed_ip` (Tier 2): set or clear a client's reservation by MAC, online or offline. The address must be inside the LAN the client last connected on and not its network, broadcast or gateway address, and an address held by another active reservation is refused. The preview shows before and after and warns when a local DNS record points at a released address. The write is a partial `PUT rest/user/{id}`, read back and reported as `verified` with any `mismatches`; confirm returns `CONFLICT` if the record changed after the preview.
+- `forget_client` (Tier 2): forget up to 20 offline clients in one `cmd/stamgr` `forget-sta` request. Every MAC must be a known client and none may be online, or nothing is sent. The records are read back with a short settle wait, and any still listed come back in `remaining`.
+
+### Notes
+
+- Migration: none. The new tools are additive.
+- The controller keeps a client's old `fixed_ip` after its reservation is turned off, so only records with `use_fixedip` true count as reserved, both in the list and in the "address already held" check.
+- `forget-sta` answers `rc: ok` whether or not it removed anything, which is why the tool checks the MACs against the known-client list first and judges success by reading the records back.
+- Network 11.0.99 stores no network id on a reservation; the network is the one whose subnet holds the address. Reserving an address on another network than the client's own needs a network override, which `set_client_fixed_ip` refuses rather than sets.
+- Verified live on Network 11.0.99 before release, read-only: `list_fixed_ip_clients` matched the console's reservations; previews of clearing a reservation and of forgetting two offline clients returned the expected before, after and impact; `forget_client` refused an online client and `set_client_fixed_ip` refused an address reserved for another client. The confirmed writes were mock-tested only at release time.
+
 ## [0.12.0] - 2026-11-15
 
 Port and service filters for traffic flows, so a check like "is NTP reaching the local server" can be answered from the flow log. Tool count is unchanged (171 network tools, 228 in total with everything loaded).
@@ -374,6 +392,7 @@ This release was driven by a real-world incident on 2026-04-18 where an offline 
 - Lazy per-product tool loading to keep the initial tool list small.
 - Claude Code plugin bundle with installation guide, setup instructions, and API reference.
 
+[0.13.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.0
 [0.12.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.12.0
 [0.11.1]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.11.1
 [0.11.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.11.0
