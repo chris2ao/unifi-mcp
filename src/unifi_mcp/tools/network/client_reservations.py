@@ -1,6 +1,6 @@
 """Client fixed-IP (DHCP) reservations and forgetting known clients.
 
-Legacy controller endpoints (Network 9.x to 11.x):
+Legacy controller endpoints (verified on Network 11.0.99):
 - GET  /proxy/network/api/s/{site}/rest/user          known clients, online and offline
 - PUT  /proxy/network/api/s/{site}/rest/user/{id}     partial update (use_fixedip, fixed_ip)
 - GET  /proxy/network/api/s/{site}/stat/sta           clients connected now
@@ -26,7 +26,7 @@ import time
 from unifi_mcp.auth.client import UnifiClient
 from unifi_mcp.errors import ErrorCategory, UnifiError
 from unifi_mcp.safety import params_hash
-from unifi_mcp.validation import check_mac, clean_text, normalize_mac, validation_error
+from unifi_mcp.validation import check_id, check_mac, clean_text, normalize_mac, validation_error
 
 GROUP = "core"
 
@@ -42,6 +42,8 @@ _STAMGR = "/proxy/network/api/s/{site}/cmd/stamgr"
 _CACHE = "clients"
 
 _MAX_FORGET = 20
+# Network purposes whose subnet can hold a client reservation (not WAN or VPN).
+_LAN_PURPOSES = ("corporate", "guest")
 # Seconds to wait between read-backs while the controller purges forgotten clients.
 _SETTLE_DELAYS: tuple[float, ...] = (1.0, 2.0, 3.0)
 _DEFAULT_PREVIEW_TTL_SECONDS = 600.0
@@ -52,23 +54,33 @@ _previewed: dict[tuple[str, str], tuple[str, float]] = {}
 
 # --- reads -------------------------------------------------------------------
 
-def _items(response) -> list[dict]:
-    rows = response.get("data", []) if isinstance(response, dict) else response
-    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+def _items(response, endpoint: str) -> list[dict]:
+    """The rows of a list response. Raises UNEXPECTED_RESPONSE for any other shape.
+
+    These reads guard irreversible writes (an empty online list would make every
+    client look offline), so a malformed answer must fail closed, not read as empty.
+    """
+    rows = response.get("data") if isinstance(response, dict) else response
+    if not isinstance(rows, list):
+        raise UnifiError(ErrorCategory.UNEXPECTED_RESPONSE,
+                         "The console returned no client list, so nothing was changed.", endpoint)
+    return [r for r in rows if isinstance(r, dict)]
 
 
 async def _fetch_users(client: UnifiClient) -> list[dict]:
     client.invalidate_cache(_CACHE)
-    return _items(await client.get(_USERS))
+    return _items(await client.get(_USERS), _USERS)
 
 
 async def _online_macs(client: UnifiClient) -> set[str]:
-    return {str(r.get("mac", "")).lower() for r in _items(await client.get(_ONLINE))}
+    return {str(r.get("mac", "")).lower() for r in _items(await client.get(_ONLINE), _ONLINE)}
 
 
 async def _lan_networks(client: UnifiClient) -> list[dict]:
     out = []
-    for net in _items(await client.get(_NETWORKS, cache_category="networks", cache_ttl=30.0)):
+    for net in _items(await client.get(_NETWORKS, cache_category="networks", cache_ttl=30.0), _NETWORKS):
+        if net.get("purpose") not in _LAN_PURPOSES or net.get("enabled") is False:
+            continue
         try:
             iface = ipaddress.ip_interface(str(net.get("ip_subnet", "")))
         except ValueError:
@@ -102,6 +114,7 @@ def _summary(row: dict) -> dict:
         "name": clean_text(row.get("name")),
         "fixed_ip": row.get("fixed_ip") if _is_reserved(row) else None,
         "local_dns_record": _dns_record(row),
+        "blocked": row.get("blocked") is True,
         "last_seen": row.get("last_seen"),
     }
 
@@ -183,7 +196,7 @@ def _not_found(message: str) -> dict:
 def _state(row: dict) -> dict:
     """The fields a reservation change depends on, used for the preview fingerprint."""
     keys = ("_id", "mac", "use_fixedip", "fixed_ip", "local_dns_record_enabled", "local_dns_record",
-            "last_connection_network_id")
+            "last_connection_network_id", "blocked")
     return {k: row.get(k) for k in keys}
 
 
@@ -216,7 +229,11 @@ def _check_address(ip: ipaddress.IPv4Address, row: dict, rows: list[dict], netwo
             f"{ip} is already reserved for {str(holder.get('mac', '')).lower()} "
             f"({clean_text(holder.get('hostname')) or 'no hostname'}). Clear that reservation first.")
     last_net = row.get("last_connection_network_id")
-    if last_net and last_net != net["id"]:
+    if not last_net:
+        return None, validation_error(
+            "The console has no record of which network this client last connected on, so the "
+            "reservation cannot be checked against it. Set it in the UniFi UI instead.")
+    if last_net != net["id"]:
         current = next((n["name"] for n in networks if n["id"] == last_net), last_net)
         return None, validation_error(
             f"{ip} is in {net['name']}, but this client last connected on {current}. Reserving an address "
@@ -227,7 +244,7 @@ def _check_address(ip: ipaddress.IPv4Address, row: dict, rows: list[dict], netwo
 def _reservation_change(row: dict, ip: ipaddress.IPv4Address | None) -> tuple[dict | None, str | None]:
     """Return (body, nothing_to_do_message)."""
     if ip is None:
-        if not _is_reserved(row):
+        if row.get("use_fixedip") is not True:
             return None, "The client has no fixed IP reservation, so there is nothing to clear."
         return {"use_fixedip": False}, None
     if _is_reserved(row) and str(row.get("fixed_ip")) == str(ip):
@@ -250,9 +267,42 @@ def _impact(row: dict, body: dict, online: bool) -> str:
 
 async def _verify_fields(client: UnifiClient, mac: str, intended: dict) -> dict:
     saved_row = _find_user(await _fetch_users(client), mac) or {}
-    saved = {k: saved_row.get(k) for k in intended}
+    saved = {k: (saved_row.get(k) is True) if k == "use_fixedip" else saved_row.get(k) for k in intended}
     mismatches = {k: {"intended": v, "saved": saved[k]} for k, v in intended.items() if saved[k] != v}
     return {"saved": saved, "verified": not mismatches, **({"mismatches": mismatches} if mismatches else {})}
+
+
+_UNKNOWN_OUTCOME = ("The request may have reached the console. Check the client with "
+                    "list_fixed_ip_clients or list_all_clients before retrying.")
+
+
+def _write_failed(e: UnifiError) -> dict:
+    return {**e.to_dict(), "executed": None, "message": f"{e.message} {_UNKNOWN_OUTCOME}"}
+
+
+def _readback_failed(result: dict, e: UnifiError) -> dict:
+    return {**result, "verified": None,
+            "message": f"The write was accepted but reading it back failed ({e.message}). {_UNKNOWN_OUTCOME}"}
+
+
+async def _apply_fixed_ip(client: UnifiClient, row: dict, mac: str, body: dict) -> dict:
+    err = check_id(row.get("_id"), "_id")
+    if err:
+        return err
+    try:
+        response = await client.put(f"/proxy/network/api/s/{{site}}/rest/user/{row['_id']}", json=body)
+    except UnifiError as e:
+        return _write_failed(e)
+    client.invalidate_cache(_CACHE)
+    result = {"executed": True, "action": "set_client_fixed_ip", "mac": mac, "response": response}
+    try:
+        check = await _verify_fields(client, mac, body)
+    except UnifiError as e:
+        return _readback_failed(result, e)
+    if not check["verified"]:
+        check["message"] = ("The console accepted the request but the record does not show the change. "
+                            "Check it with list_fixed_ip_clients.")
+    return {**result, **check}
 
 
 async def set_client_fixed_ip(
@@ -266,12 +316,12 @@ async def set_client_fixed_ip(
     network, broadcast or gateway address. The confirmed write is read back and
     reported as `verified`, with `mismatches` when the console saved something else.
     """
-    params = {"mac": mac, "fixed_ip": fixed_ip}
     err = check_mac(mac)
     ip, ip_err = _parse_ip(fixed_ip)
     if err or ip_err:
         return err or ip_err
     norm = normalize_mac(mac)
+    params = {"mac": norm, "fixed_ip": str(ip) if ip is not None else None}
     try:
         rows = await _fetch_users(client)
         row = _find_user(rows, norm)
@@ -289,31 +339,19 @@ async def set_client_fixed_ip(
     except UnifiError as e:
         return e.to_dict()
     state = {"row": _state(row), "body": body}
-    if not confirm:
-        _remember_preview(client, "set_client_fixed_ip", params, state)
-        target = f"reserve {body['fixed_ip']} for" if ip is not None else "clear the fixed IP of"
-        return {
-            "preview": True, "action": "set_client_fixed_ip", "mac": norm,
-            "client": _summary(row), "online": online,
-            "before": {"use_fixedip": bool(row.get("use_fixedip")), "fixed_ip": row.get("fixed_ip")},
-            "after": body, **({"network": net["name"]} if net else {}),
-            "impact": _impact(row, body, online),
-            "message": f"Will {target} {norm}. Call again with confirm=True to execute.",
-        }
-    err = _check_preview(client, "set_client_fixed_ip", params, state)
-    if err:
-        return err
-    try:
-        response = await client.put(f"/proxy/network/api/s/{{site}}/rest/user/{row['_id']}", json=body)
-        client.invalidate_cache(_CACHE)
-        check = await _verify_fields(client, norm, body)
-    except UnifiError as e:
-        return e.to_dict()
-    result = {"executed": True, "action": "set_client_fixed_ip", "mac": norm, "response": response, **check}
-    if not check["verified"]:
-        result["message"] = ("The console accepted the request but the record does not show the change. "
-                             "Check it with list_fixed_ip_clients.")
-    return result
+    if confirm:
+        return (_check_preview(client, "set_client_fixed_ip", params, state)
+                or await _apply_fixed_ip(client, row, norm, body))
+    _remember_preview(client, "set_client_fixed_ip", params, state)
+    target = f"reserve {body['fixed_ip']} for" if ip is not None else "clear the fixed IP of"
+    return {
+        "preview": True, "action": "set_client_fixed_ip", "mac": norm,
+        "client": _summary(row), "online": online,
+        "before": {"use_fixedip": row.get("use_fixedip") is True, "fixed_ip": row.get("fixed_ip")},
+        "after": body, **({"network": net["name"]} if net else {}),
+        "impact": _impact(row, body, online),
+        "message": f"Will {target} {norm}. Call again with confirm=True to execute.",
+    }
 
 
 # --- forget_client -----------------------------------------------------------
@@ -344,19 +382,43 @@ async def _settle_remaining(client: UnifiClient, macs: list[str]) -> list[str]:
     return remaining
 
 
-async def forget_client(client: UnifiClient, macs: list[str] | str, confirm: bool = False) -> dict:
+async def _apply_forget(client: UnifiClient, wanted: list[str]) -> dict:
+    try:
+        response = await client.post(_STAMGR, json={"cmd": "forget-sta", "macs": wanted})
+    except UnifiError as e:
+        return _write_failed(e)
+    client.invalidate_cache(_CACHE)
+    result = {"executed": True, "action": "forget_client", "macs": wanted, "response": response}
+    try:
+        remaining = await _settle_remaining(client, wanted)
+    except UnifiError as e:
+        return _readback_failed(result, e)
+    result = {**result, "remaining": remaining, "verified": not remaining}
+    if remaining:
+        result["message"] = ("The console accepted the request but still lists "
+                             f"{', '.join(remaining)}. It may still be purging; check list_all_clients "
+                             "in a minute before retrying.")
+    return result
+
+
+async def forget_client(
+    client: UnifiClient, macs: list[str] | str, include_blocked: bool = False, confirm: bool = False,
+) -> dict:
     """Forget offline clients: delete their known-client records. Irreversible; requires confirm=True after previewing.
 
     `macs` is one MAC or a list of up to 20. Every MAC must be a known client
     (nothing is sent otherwise) and none may be online. Forgetting removes the
-    client's name, notes, fixed-IP reservation and history; a forgotten device
-    that comes back shows up as a new client. The records are read back
+    client's name, notes, fixed-IP reservation, block and history; a forgotten
+    device that comes back shows up as a new, unblocked client. Blocked clients
+    are refused unless `include_blocked=True`. The records are read back
     afterwards and any still listed are reported in `remaining`.
     """
     wanted, err = _parse_macs(macs)
     if err:
         return err
-    params = {"macs": wanted}
+    if not isinstance(include_blocked, bool):
+        return validation_error("include_blocked must be a boolean.")
+    params = {"macs": wanted, "include_blocked": include_blocked}
     try:
         rows = await _fetch_users(client)
         found = [_find_user(rows, m) for m in wanted]
@@ -368,6 +430,11 @@ async def forget_client(client: UnifiClient, macs: list[str] | str, confirm: boo
         return e.to_dict()
     if online:
         return validation_error(f"{', '.join(online)} is online. Only offline clients can be forgotten.")
+    blocked = [m for m, r in zip(wanted, found) if r.get("blocked") is True]
+    if blocked and not include_blocked:
+        return validation_error(
+            f"{', '.join(blocked)} is blocked. Forgetting a client also removes its block, so a blocked "
+            "device that returns can connect. Pass include_blocked=True to forget it anyway.")
     state = [_state(r) for r in found]
     if not confirm:
         _remember_preview(client, "forget_client", params, state)
@@ -377,26 +444,13 @@ async def forget_client(client: UnifiClient, macs: list[str] | str, confirm: boo
                   "This cannot be undone; a forgotten device that returns appears as a new client.")
         if reserved:
             impact += f" Reservations released: {', '.join(reserved)}."
+        if blocked:
+            impact += f" Blocks removed: {', '.join(blocked)}."
         return {
             "preview": True, "action": "forget_client", "clients": summaries, "impact": impact,
             "message": f"Will forget {len(wanted)} client(s). Call again with confirm=True to execute.",
         }
-    err = _check_preview(client, "forget_client", params, state)
-    if err:
-        return err
-    try:
-        response = await client.post(_STAMGR, json={"cmd": "forget-sta", "macs": wanted})
-        client.invalidate_cache(_CACHE)
-        remaining = await _settle_remaining(client, wanted)
-    except UnifiError as e:
-        return e.to_dict()
-    result = {"executed": True, "action": "forget_client", "macs": wanted, "response": response,
-              "remaining": remaining, "verified": not remaining}
-    if remaining:
-        result["message"] = ("The console accepted the request but still lists "
-                             f"{', '.join(remaining)}. It may still be purging; check list_all_clients "
-                             "in a minute before retrying.")
-    return result
+    return _check_preview(client, "forget_client", params, state) or await _apply_forget(client, wanted)
 
 
 TOOLS = [list_fixed_ip_clients, set_client_fixed_ip, forget_client]

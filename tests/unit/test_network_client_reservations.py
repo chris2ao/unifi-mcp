@@ -457,6 +457,208 @@ async def test_forget_conflict_when_record_changed_after_preview(mock_client):
     assert not post.called
 
 
+# --- review fixes: fail closed, blocked clients, read-back errors -------------
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_forget_refuses_blocked_client_unless_acknowledged(mock_client):
+    from unifi_mcp.tools.network.client_reservations import forget_client
+
+    rows = [r if r["mac"] != MAC_WIFI else {**r, "blocked": True} for r in users()]
+    mock_reads(rows)
+    refused = await forget_client(mock_client, macs=[MAC_WIFI])
+    assert refused["category"] == "VALIDATION_ERROR"
+    assert "block" in refused["message"]
+    preview = await forget_client(mock_client, macs=[MAC_WIFI], include_blocked=True)
+    assert preview["preview"] is True
+    assert preview["clients"][0]["blocked"] is True
+    assert "Blocks removed" in preview["impact"]
+
+
+@pytest.mark.asyncio
+async def test_forget_rejects_non_boolean_include_blocked(mock_client):
+    from unifi_mcp.tools.network.client_reservations import forget_client
+
+    result = await forget_client(mock_client, macs=[MAC_WIFI], include_blocked="yes")
+    assert result["category"] == "VALIDATION_ERROR"
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"meta": {"rc": "error"}}, {"meta": {"rc": "ok"}, "data": None}, "x"])
+async def test_forget_fails_closed_when_online_list_is_malformed(mock_client, body):
+    from unifi_mcp.tools.network.client_reservations import forget_client
+
+    respx.get(USERS).mock(return_value=ok(users()))
+    respx.get(ONLINE).mock(return_value=httpx.Response(200, json=body))
+    post = respx.post(STAMGR).mock(return_value=ok([]))
+    result = await forget_client(mock_client, macs=[MAC_WIFI])
+    assert result["category"] == "UNEXPECTED_RESPONSE"
+    assert not post.called
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_forget_readback_error_still_reports_executed(mock_client):
+    from unifi_mcp.tools.network.client_reservations import forget_client
+
+    route = mock_reads()
+    await forget_client(mock_client, macs=[MAC_WIFI])
+    route.side_effect = [ok(users()), httpx.Response(500)]
+    respx.post(STAMGR).mock(return_value=ok([]))
+    result = await forget_client(mock_client, macs=[MAC_WIFI], confirm=True)
+    assert result["executed"] is True
+    assert result["verified"] is None
+    assert "reading it back failed" in result["message"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_forget_write_error_reports_unknown_outcome(mock_client):
+    from unifi_mcp.tools.network.client_reservations import forget_client
+
+    mock_reads()
+    await forget_client(mock_client, macs=[MAC_WIFI])
+    respx.post(STAMGR).mock(return_value=httpx.Response(500))
+    result = await forget_client(mock_client, macs=[MAC_WIFI], confirm=True)
+    assert result["error"] is True
+    assert result["executed"] is None
+    assert "before retrying" in result["message"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_forget_confirm_normalizes_and_dedupes(mock_client):
+    from unifi_mcp.tools.network.client_reservations import forget_client
+
+    route = mock_reads()
+    await forget_client(mock_client, macs=["AA-BB-CC-00-00-04"])
+    route.side_effect = [ok(users()), ok([r for r in users() if r["mac"] != MAC_WIFI])]
+    post = respx.post(STAMGR).mock(return_value=ok([]))
+    result = await forget_client(mock_client, macs=[MAC_WIFI, "aabbcc000004"], confirm=True)
+    assert sent_json(post)["macs"] == [MAC_WIFI]
+    assert result["verified"] is True
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_set_fixed_ip_readback_error_still_reports_executed(mock_client):
+    from unifi_mcp.tools.network.client_reservations import set_client_fixed_ip
+
+    route = mock_reads()
+    await set_client_fixed_ip(mock_client, mac=MAC_OFFLINE, fixed_ip=None)
+    route.side_effect = [ok(users()), httpx.Response(500)]
+    respx.put(f"{USERS}/u1").mock(return_value=ok([]))
+    result = await set_client_fixed_ip(mock_client, mac=MAC_OFFLINE, fixed_ip=None, confirm=True)
+    assert result["executed"] is True
+    assert result["verified"] is None
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_set_fixed_ip_refuses_record_with_bad_id(mock_client):
+    from unifi_mcp.tools.network.client_reservations import set_client_fixed_ip
+
+    rows = [r if r["mac"] != MAC_OFFLINE else {**r, "_id": "../x"} for r in users()]
+    mock_reads(rows)
+    await set_client_fixed_ip(mock_client, mac=MAC_OFFLINE, fixed_ip=None)
+    put = respx.put(url__regex=r".*/rest/user/.*").mock(return_value=ok([]))
+    result = await set_client_fixed_ip(mock_client, mac=MAC_OFFLINE, fixed_ip=None, confirm=True)
+    assert result["category"] == "VALIDATION_ERROR"
+    assert not put.called
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_set_fixed_ip_refuses_client_without_last_network(mock_client):
+    from unifi_mcp.tools.network.client_reservations import set_client_fixed_ip
+
+    rows = [r if r["mac"] != MAC_WIFI else {**r, "last_connection_network_id": None} for r in users()]
+    mock_reads(rows)
+    result = await set_client_fixed_ip(mock_client, mac=MAC_WIFI, fixed_ip="192.168.1.80")
+    assert result["category"] == "VALIDATION_ERROR"
+    assert "last connected" in result["message"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_set_fixed_ip_ignores_vpn_and_disabled_subnets(mock_client):
+    from unifi_mcp.tools.network.client_reservations import set_client_fixed_ip
+
+    mock_reads()
+    respx.get(NETWORKS).mock(return_value=httpx.Response(200, json={"meta": {"rc": "ok"}, "data": [
+        {"_id": LAN_ID, "name": "LAN", "purpose": "corporate", "ip_subnet": "192.168.1.1/24", "enabled": False},
+        {"_id": "vpn", "name": "VPN", "purpose": "remote-user-vpn", "ip_subnet": "192.168.1.1/24"},
+    ]}))
+    result = await set_client_fixed_ip(mock_client, mac=MAC_WIFI, fixed_ip="192.168.1.80")
+    assert result["category"] == "VALIDATION_ERROR"
+    assert "not inside any LAN subnet" in result["message"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_set_fixed_ip_clears_flag_even_without_address(mock_client):
+    from unifi_mcp.tools.network.client_reservations import set_client_fixed_ip
+
+    rows = [r if r["mac"] != MAC_WIFI else {**r, "use_fixedip": True, "fixed_ip": ""} for r in users()]
+    mock_reads(rows)
+    result = await set_client_fixed_ip(mock_client, mac=MAC_WIFI, fixed_ip=None)
+    assert result["preview"] is True
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_set_fixed_ip_verify_treats_missing_flag_as_false(mock_client):
+    from unifi_mcp.tools.network.client_reservations import set_client_fixed_ip
+
+    route = mock_reads()
+    await set_client_fixed_ip(mock_client, mac=MAC_OFFLINE, fixed_ip=None)
+    after = [r if r["mac"] != MAC_OFFLINE else {k: v for k, v in r.items() if k != "use_fixedip"}
+             for r in users()]
+    route.side_effect = [ok(users()), ok(after)]
+    respx.put(f"{USERS}/u1").mock(return_value=ok([]))
+    result = await set_client_fixed_ip(mock_client, mac=MAC_OFFLINE, fixed_ip=None, confirm=True)
+    assert result["verified"] is True
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_set_fixed_ip_confirm_accepts_differently_written_mac(mock_client):
+    from unifi_mcp.tools.network.client_reservations import set_client_fixed_ip
+
+    route = mock_reads()
+    await set_client_fixed_ip(mock_client, mac="AA:BB:CC:00:00:01", fixed_ip=None)
+    after = [r if r["mac"] != MAC_OFFLINE else {**r, "use_fixedip": False} for r in users()]
+    route.side_effect = [ok(users()), ok(after)]
+    respx.put(f"{USERS}/u1").mock(return_value=ok([]))
+    result = await set_client_fixed_ip(mock_client, mac="aabbcc000001", fixed_ip=None, confirm=True)
+    assert result["verified"] is True
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_fixed_ip_clients_returns_error_dict(mock_client):
+    from unifi_mcp.tools.network.client_reservations import list_fixed_ip_clients
+
+    respx.get(USERS).mock(return_value=httpx.Response(500))
+    result = await list_fixed_ip_clients(mock_client)
+    assert result["error"] is True
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_preview_expires_after_ttl(mock_client, monkeypatch):
+    from unifi_mcp.tools.network import client_reservations as mod
+
+    mock_reads()
+    await mod.forget_client(mock_client, macs=[MAC_WIFI])
+    monkeypatch.setattr(mod, "_ttl", lambda client: -1.0)
+    post = respx.post(STAMGR).mock(return_value=ok([]))
+    result = await mod.forget_client(mock_client, macs=[MAC_WIFI], confirm=True)
+    assert result["category"] == "PREVIEW_REQUIRED"
+    assert not post.called
+
+
 # --- registration ------------------------------------------------------------
 
 def test_module_declares_core_group_and_tier2_tools():

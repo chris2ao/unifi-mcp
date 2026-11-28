@@ -296,10 +296,10 @@ Rate limits (HTTP 429) surface as a `CONNECTION_ERROR` with `rate_limited: true`
 | State | Tools in Context |
 |---|---|
 | Startup (utility only) | 8 |
-| After `load_network_tools(groups=["core"])` | 88 |
-| After `load_network_tools` (all groups) | 179 |
-| After `load_protect_tools` (all groups) | 219 (on a console with Protect) |
-| After `load_access_tools` | 219 (no Access hardware on test console) |
+| After `load_network_tools(groups=["core"])` | 91 |
+| After `load_network_tools` (all groups) | 182 |
+| After `load_protect_tools` (all groups) | 222 (on a console with Protect) |
+| After `load_access_tools` | 222 (no Access hardware on test console) |
 | After `load_cloud_tools` | 231 (with `UNIFI_CLOUD_API_KEY` set) |
 
 ### OpenAPI Coverage
