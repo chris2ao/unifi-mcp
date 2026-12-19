@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- HTTP 429 retries in the Integration API client now apply to GET requests and to the read-only POST query endpoints (`system-log/all`, `system-log/count`, listed in `client.READ_ONLY_POST_PATHS`) only. A mutating request (any other POST, PUT, PATCH or DELETE) that meets a 429 is sent once and not replayed automatically: the console may have applied the change before answering 429, so the `RATE_LIMITED` error says the write was not repeated and to check the console state before retrying. Previously every method was retried, which could repeat a mutation whose outcome was not known. No duplicate write is claimed to have occurred; this is a precaution.
+
 ## [0.13.0] - 2026-11-28
 
 Fixed-IP (DHCP) reservations and forgetting clients, so a retired or rebuilt device can be cleaned off the console through MCP instead of the UniFi UI or raw REST calls. Network goes from 171 tools to 174 (231 in total with everything loaded).

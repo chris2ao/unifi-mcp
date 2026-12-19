@@ -21,8 +21,31 @@ INTEGRATION_PAGE_SIZE_MAX = 1000
 # the cap, then surface RATE_LIMITED to the caller.
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_MAX_WAIT_SECONDS = 5.0
+# POST endpoints that are pure queries: the body is a filter or window and the
+# request cannot change console state, so replaying one after a 429 is safe.
+# Matched as a suffix of the resolved request path. Every other POST, and all
+# PUT, PATCH and DELETE requests, count as mutations and are not replayed.
+READ_ONLY_POST_PATHS = (
+    "/system-log/all",    # paged event query
+    "/system-log/count",  # aggregate count query
+)
 # Client-wide request timeout; slow commands pass a longer per-request timeout.
 DEFAULT_TIMEOUT_SECONDS = 30.0
+
+
+def _safe_to_replay(method: str, path: str) -> bool:
+    """Whether a 429 on this request may be answered with another request.
+
+    GET is always safe. POST is safe only for the query endpoints in
+    READ_ONLY_POST_PATHS. PUT, PATCH and DELETE are never replayed: the console
+    may have applied the change before answering 429, and repeating it could
+    apply it a second time with an outcome the caller cannot see.
+    """
+    if method == "GET":
+        return True
+    if method == "POST":
+        return any(path.endswith(suffix) for suffix in READ_ONLY_POST_PATHS)
+    return False
 
 
 def _retry_wait_seconds(response: httpx.Response, attempt: int) -> float:
@@ -41,14 +64,29 @@ def _retry_wait_seconds(response: httpx.Response, attempt: int) -> float:
     return min(wait, RATE_LIMIT_MAX_WAIT_SECONDS)
 
 
-def _status_error(category: ErrorCategory, method: str, path: str, status: int) -> UnifiError:
-    """Build the UnifiError for a mapped HTTP error status."""
+def _status_error(
+    category: ErrorCategory, method: str, path: str, status: int, *, replayed: bool = True
+) -> UnifiError:
+    """Build the UnifiError for a mapped HTTP error status.
+
+    `replayed` says whether the request was retried after a 429. A mutating
+    request that was not replayed gets a message telling the caller to check
+    the console state before retrying, rather than one that assumes the write
+    never happened.
+    """
     message = f"{method} {path} returned {status}"
     if category == ErrorCategory.RATE_LIMITED:
-        message += (
-            f" after {RATE_LIMIT_RETRIES} retries (the console is rate limiting "
-            "requests; wait a few seconds and retry)"
-        )
+        if replayed:
+            message += (
+                f" after {RATE_LIMIT_RETRIES} retries (the console is rate limiting "
+                "requests; wait a few seconds and retry)"
+            )
+        else:
+            message += (
+                " and was not replayed automatically: this request changes console "
+                "state and the console may have applied it before answering 429. "
+                "Check the console state before retrying."
+            )
     return UnifiError(category, message, endpoint=path)
 
 
@@ -273,13 +311,21 @@ class UnifiClient:
     async def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         """Send one request, retrying HTTP 429 with bounded Retry-After waits.
 
-        Every attempt is logged to the discovery registry. The final response is
-        returned as-is; a persistent 429 maps to RATE_LIMITED in the callers.
+        GET and the read-only POST query endpoints are retried. A mutating
+        request that meets a 429 is returned after a single attempt, so the
+        caller can report the write was not repeated. Every attempt is logged
+        to the discovery registry. The final response is returned as-is; a
+        persistent 429 maps to RATE_LIMITED in the callers.
         """
+        replayable = _safe_to_replay(method, path)
         for attempt in range(RATE_LIMIT_RETRIES + 1):
             response = await self._http.request(method, path, **kwargs)
             self.discovery.log(path, method, response.status_code)
-            if response.status_code != 429 or attempt == RATE_LIMIT_RETRIES:
+            if (
+                response.status_code != 429
+                or not replayable
+                or attempt == RATE_LIMIT_RETRIES
+            ):
                 return response
             await asyncio.sleep(_retry_wait_seconds(response, attempt))
         return response
@@ -309,7 +355,10 @@ class UnifiClient:
             if response.status_code >= 400:
                 category = status_to_category(response.status_code)
                 if category:
-                    raise _status_error(category, method, path, response.status_code)
+                    raise _status_error(
+                        category, method, path, response.status_code,
+                        replayed=_safe_to_replay(method, path),
+                    )
                 response.raise_for_status()
 
             content_type = response.headers.get("content-type", "")
