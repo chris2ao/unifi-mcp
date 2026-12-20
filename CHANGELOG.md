@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-19
+
+A change that meets the console's rate limit is sent once and no longer repeated automatically. Tool count is unchanged (231 in total with everything loaded).
+
 ### Changed
 
 - HTTP 429 retries in the Integration API client now apply to GET requests and to the read-only POST query endpoints (`system-log/all`, `system-log/count`, listed in `client.READ_ONLY_POST_PATHS`) only. A mutating request (any other POST, PUT, PATCH or DELETE) that meets a 429 is sent once and not replayed automatically: the console may have applied the change before answering 429, so the `RATE_LIMITED` error says the write was not repeated and to check the console state before retrying. Previously every method was retried, which could repeat a mutation whose outcome was not known. No duplicate write is claimed to have occurred; this is a precaution.
+
+### Notes
+
+- Migration: none for reads. A script or prompt that relied on a write being repeated after HTTP 429 now gets `RATE_LIMITED` at once: check on the console whether the change was applied, then repeat it if it was not.
+- Tested with mocked console replies. No live console was rate limited for this release.
 
 ## [0.13.0] - 2026-11-28
 
@@ -399,6 +408,7 @@ This release was driven by a real-world incident on 2026-04-18 where an offline 
 - Lazy per-product tool loading to keep the initial tool list small.
 - Claude Code plugin bundle with installation guide, setup instructions, and API reference.
 
+[0.13.1]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.1
 [0.13.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.0
 [0.12.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.12.0
 [0.11.1]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.11.1
