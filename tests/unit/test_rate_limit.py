@@ -2,6 +2,12 @@
 
 UniFi Protect's Integration API allows 10 requests per second and answers
 bursts with 429 plus `Retry-After: 1` (verified on Protect 7.2.105).
+
+Retries apply to GET requests and to the read-only POST query endpoints listed
+in `client.READ_ONLY_POST_PATHS`. A mutating request (any other POST, PUT,
+PATCH or DELETE) that meets a 429 is sent once and not replayed: the console
+may have applied the change before answering 429, so the caller gets a clear
+RATE_LIMITED result saying the write was not repeated.
 """
 import httpx
 import pytest
@@ -100,7 +106,7 @@ async def test_unparseable_retry_after_falls_back_to_backoff(client, sleeps):
 
 
 @respx.mock
-async def test_post_also_retries(client, sleeps):
+async def test_post_read_only_query_retries(client, sleeps):
     path = "/proxy/network/v2/api/site/default/system-log/all"
     route = respx.post(f"{BASE}{path}").mock(side_effect=[
         _limited("1"),
@@ -108,6 +114,53 @@ async def test_post_also_retries(client, sleeps):
     ])
     assert await client.post(path, json={}) == {"data": []}
     assert route.call_count == 2
+    assert sleeps == [1.0]
+
+
+@respx.mock
+async def test_post_mutation_is_not_replayed_after_429(client, sleeps):
+    path = "/proxy/protect/integration/v1/alarm-manager/arm-profiles"
+    route = respx.post(f"{BASE}{path}").mock(return_value=_limited("1"))
+    with pytest.raises(UnifiError) as exc:
+        await client.post(path, json={"name": "night"})
+    assert exc.value.category == ErrorCategory.RATE_LIMITED
+    assert route.call_count == 1
+    assert sleeps == []
+    assert "not replayed" in exc.value.message
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+@respx.mock
+async def test_mutation_methods_are_not_replayed_after_429(client, sleeps, method):
+    path = "/proxy/protect/integration/v1/alarm-manager/arm-profiles/p1"
+    route = getattr(respx, method.lower())(f"{BASE}{path}").mock(
+        return_value=_limited("1")
+    )
+    if method == "PUT":
+        call = client.put(path, json={})
+    elif method == "PATCH":
+        call = client.patch(path, json={})
+    else:
+        call = client.delete(path)
+    with pytest.raises(UnifiError) as exc:
+        await call
+    assert exc.value.category == ErrorCategory.RATE_LIMITED
+    assert route.call_count == 1
+    assert sleeps == []
+    assert "not replayed" in exc.value.message
+
+
+@respx.mock
+async def test_unreplayed_write_is_logged_once_to_discovery(client, sleeps):
+    respx.post(f"{BASE}/proxy/protect/integration/v1/alarm-manager/arm-profiles").mock(
+        return_value=_limited("1")
+    )
+    with pytest.raises(UnifiError):
+        await client.post(
+            "/proxy/protect/integration/v1/alarm-manager/arm-profiles", json={}
+        )
+    statuses = [entry["status_code"] for entry in client.discovery.get_report()]
+    assert statuses == [429]
 
 
 @respx.mock

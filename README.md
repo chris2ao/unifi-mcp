@@ -489,7 +489,7 @@ Tier 2 tools only run after a preview with identical parameters. Call the tool w
 
 **A tool returns `RATE_LIMITED`**
 
-The console throttles bursts. UniFi Protect's Integration API allows 10 requests per second and answers with HTTP 429 and `Retry-After: 1`. The server already retries up to 3 times (honoring `Retry-After`, capped at 5 seconds), so a `RATE_LIMITED` error means the burst kept going. Wait a few seconds and retry, and avoid fanning out many Protect calls at once. If a loader reports that its probe hit the rate limit, call it again; the product is not missing.
+The console throttles bursts. UniFi Protect's Integration API allows 10 requests per second and answers with HTTP 429 and `Retry-After: 1`. The server already retries up to 3 times (honoring `Retry-After`, capped at 5 seconds) for GET requests and for the read-only POST query endpoints (`system-log/all`, `system-log/count`), so a `RATE_LIMITED` error from those means the burst kept going. Wait a few seconds and retry, and avoid fanning out many Protect calls at once. A mutating request (any other POST, PUT, PATCH or DELETE) that meets a 429 is not replayed automatically, because the console may have applied the change before answering; its `RATE_LIMITED` error says the request was not repeated, so check the console state before retrying. If a loader reports that its probe hit the rate limit, call it again; the product is not missing.
 
 **Environment variables not picked up by the MCP server**
 
