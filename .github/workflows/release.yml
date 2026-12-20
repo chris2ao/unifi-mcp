@@ -1,0 +1,31 @@
+# Publishes a release when a merge into main raises the version: the tag v<version> on that commit, and a
+# GitHub release with the version's section of CHANGELOG.md as its notes. A version that has a release is left alone.
+name: Release
+on:
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+permissions: {}
+concurrency:
+  group: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the version's release, unless it has one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 .github/release-notes.py --version)
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released"
+            exit 0
+          fi
+          python3 .github/release-notes.py >"$RUNNER_TEMP/notes.md"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "v$version" --notes-file "$RUNNER_TEMP/notes.md"

@@ -66,6 +66,15 @@ The diff needs `UNIFI_HOST` and `UNIFI_API_KEY` for the Network spec and honors 
 4. CI must pass before review.
 5. Squash-and-merge is the default merge strategy.
 
+## Releases
+
+Every change to what the server does goes out as a release. Changes to tests, docs or CI alone do not need one. In the same pull request:
+
+1. Raise the version in `pyproject.toml`, `uv.lock` (run `uv lock`) and `.claude-plugin/plugin.json`. A fix raises the last number. New tools, new options and changes that break how someone uses the server raise the middle one.
+2. Write the release notes in `CHANGELOG.md`, in a section `## [<version>] - <YYYY-MM-DD>` under `[Unreleased]`, and add the version's link to the list at the end of the file. Start with a sentence that says what changes for the user. Under `Notes`, say whether a user has to do anything and what was tested.
+
+A unit test fails when the three versions differ or the section is missing. After the merge, the Release workflow creates the tag `v<version>` and the GitHub release, with that section as its notes. Do not create either by hand.
+
 ## Commit messages
 
 Conventional Commits format: `<type>: <description>` where type is one of `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `ci`.
