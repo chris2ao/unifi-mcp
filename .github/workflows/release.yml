@@ -23,7 +23,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python3 .github/release-notes.py --version)
-          if gh release view "v$version" >/dev/null 2>&1; then
+          tag=$(git ls-remote origin "refs/tags/v$version")
+          if [ -n "$tag" ]; then
+            # GitHub would publish whatever commit the tag names, so it must be one that was merged into main.
+            where=$(gh api "repos/$GITHUB_REPOSITORY/compare/v$version...$GITHUB_SHA" --jq .status)
+            if [ "$where" != ahead ] && [ "$where" != identical ]; then
+              echo "::error::the tag v$version names a commit that is not in main; delete the tag, then run this again"
+              exit 1
+            fi
+            gh release view "v$version" >/dev/null
             echo "v$version is already released"
             exit 0
           fi

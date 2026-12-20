@@ -58,9 +58,10 @@ def test_version_files_must_agree(tmp_path, stale):
         release_notes.version_of(make_repo(tmp_path, **{stale: "1.1.0"}))
 
 
-def test_version_must_be_three_numbers(tmp_path):
+@pytest.mark.parametrize("version", ["1.2.0; id", "1.2", "1.2.0rc1", "1.2.\uff10"])
+def test_version_must_be_three_numbers(tmp_path, version):
     with pytest.raises(release_notes.ReleaseError, match="three numbers"):
-        release_notes.version_of(make_repo(tmp_path, *["1.2.0; id"] * 3))
+        release_notes.version_of(make_repo(tmp_path, *[version] * 3))
 
 
 def test_notes_are_the_versions_own_section():

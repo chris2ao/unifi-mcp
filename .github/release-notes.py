@@ -39,7 +39,7 @@ def version_of(root: Path) -> str:
     if len(set(found.values())) != 1:
         raise ReleaseError("the version differs between files: " + ", ".join(f"{k} has {v}" for k, v in found.items()))
     version = project["version"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ReleaseError("the version must be three numbers, such as 0.13.1")
     return version
 
