@@ -149,12 +149,99 @@ async def test_create_zbf_policy_confirmed(mock_client):
 
 @respx.mock
 @pytest.mark.asyncio
+async def test_update_zbf_policy_preview(mock_client):
+    """Preview reports the pending update and performs no network write."""
+    from unifi_mcp.tools.network.zbf import update_zbf_policy
+
+    policy_id = "64b7f3c2e4a6b8c0d2e4f6a8"
+    updates = {"action": "BLOCK", "enabled": False, "logging": True}
+    route = respx.put(
+        f"https://192.168.1.1/proxy/network/v2/api/site/default/firewall-policies/{policy_id}"
+    ).mock(return_value=httpx.Response(200, json={"data": {"_id": policy_id}}))
+
+    result = await update_zbf_policy(
+        mock_client, policy_id=policy_id, updates=updates, confirm=False
+    )
+
+    assert result["preview"] is True
+    assert result["action"] == "update_zbf_policy"
+    assert result["policy_id"] == policy_id
+    assert result["updates"] == updates
+    assert "confirm=True" in result["message"]
+    assert route.called is False
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_update_zbf_policy_confirmed(mock_client, monkeypatch):
+    """Confirm PUTs the updates to the v2 policy endpoint and invalidates the zbf cache."""
+    from unifi_mcp.tools.network.zbf import update_zbf_policy
+
+    invalidated = []
+    monkeypatch.setattr(mock_client, "invalidate_cache", invalidated.append)
+    policy_id = "64b7f3c2e4a6b8c0d2e4f6a8"
+    updates = {"action": "BLOCK", "enabled": False, "logging": True}
+    expected_url = (
+        f"https://192.168.1.1/proxy/network/v2/api/site/default/firewall-policies/{policy_id}"
+    )
+    seen = {}
+
+    def on_put(request):
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"data": {"_id": policy_id, **updates}})
+
+    route = respx.put(expected_url).mock(side_effect=on_put)
+    result = await update_zbf_policy(
+        mock_client, policy_id=policy_id, updates=updates, confirm=True
+    )
+
+    assert result["executed"] is True
+    assert result["action"] == "update_zbf_policy"
+    assert result["response"]["data"]["_id"] == policy_id
+    assert route.called is True
+    assert seen["url"] == expected_url
+    assert seen["body"] == updates
+    assert invalidated == ["zbf"]
+
+
+@respx.mock
+@pytest.mark.asyncio
 async def test_delete_zbf_policy_preview(mock_client):
     from unifi_mcp.tools.network.zbf import delete_zbf_policy
 
     result = await delete_zbf_policy(mock_client, policy_id="pol001", confirm=False)
     assert result["preview"] is True
     assert result["action"] == "delete_zbf_policy"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_delete_zbf_policy_confirmed(mock_client, monkeypatch):
+    """Confirm DELETEs the v2 policy endpoint and invalidates the zbf cache."""
+    from unifi_mcp.tools.network.zbf import delete_zbf_policy
+
+    invalidated = []
+    monkeypatch.setattr(mock_client, "invalidate_cache", invalidated.append)
+    policy_id = "64b7f3c2e4a6b8c0d2e4f6a8"
+    expected_url = (
+        f"https://192.168.1.1/proxy/network/v2/api/site/default/firewall-policies/{policy_id}"
+    )
+    seen = {}
+
+    def on_delete(request):
+        seen["url"] = str(request.url)
+        return httpx.Response(200, json={"data": {"_id": policy_id, "deleted": True}})
+
+    route = respx.delete(expected_url).mock(side_effect=on_delete)
+    result = await delete_zbf_policy(mock_client, policy_id=policy_id, confirm=True)
+
+    assert result["executed"] is True
+    assert result["action"] == "delete_zbf_policy"
+    assert result["response"]["data"]["deleted"] is True
+    assert route.called is True
+    assert seen["url"] == expected_url
+    assert invalidated == ["zbf"]
 
 
 def test_zbf_tools_list():
