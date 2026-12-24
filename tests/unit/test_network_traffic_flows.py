@@ -385,13 +385,42 @@ async def test_scan_long_window_pages_each_slice_under_global_cap(mock_client):
     flows, total, truncated, scan = await tf._scan(mock_client, 300, {}, 700)
     assert len(flows) == 700
     assert truncated is True
-    assert scan["incomplete"] is False
+    assert scan["incomplete"] is True
+    assert scan["unscanned_ranges"] == [
+        {"start_ms": NOW - 300 * 60_000, "end_ms": NOW - 120 * 60_000}
+    ]
     assert route.call_count == 2  # global cap reached in the newest slice
     bodies = [body_of(route, i) for i in range(2)]
     assert all(b["timestampTo"] == NOW for b in bodies)
     assert all(b["timestampFrom"] == NOW - 120 * 60_000 for b in bodies)
     assert [b["pageNumber"] for b in bodies] == [0, 1]
     assert [b["pageSize"] for b in bodies] == [500, 200]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_scan_partial_slice_later_page_error_discards_slice_and_excludes_total(mock_client):
+    route = respx.post(URL).mock(side_effect=[
+        httpx.Response(200, json={
+            "data": [{"id": "partial-1", "flow_start_time": 1},
+                     {"id": "partial-2", "flow_start_time": 2}],
+            "total_element_count": 10, "has_next": True}),
+        httpx.Response(500, text="boom"),
+        httpx.Response(200, json=fixture()),
+    ])
+    flows, total, truncated, scan = await tf._scan(mock_client, 240, {}, 2000)
+    # Partial slice is all-or-nothing: its two collected flows and its
+    # advertised total of 10 are discarded, only the older slice counts.
+    assert [f["id"] for f in flows] == [f["id"] for f in fixture()["data"]]
+    assert total == 6
+    assert scan["incomplete"] is True
+    assert scan["failed_ranges"] == [
+        {"start_ms": NOW - 120 * 60_000, "end_ms": NOW, "error": "CONNECTION_ERROR"}
+    ]
+    assert scan["unscanned_ranges"] == []
+    assert route.call_count == 3
+    assert body_of(route, 1)["pageNumber"] == 1
+    assert body_of(route, 2)["timestampFrom"] == NOW - 240 * 60_000
 
 
 @respx.mock

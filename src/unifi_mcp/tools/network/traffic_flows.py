@@ -196,18 +196,31 @@ async def _scan(client: UnifiClient, minutes: int, filters: dict, max_flows: int
     scan_info["failed_ranges"] and the scan continues with the next slice;
     other errors propagate. Windows over 120 minutes are split, capped at
     MAX_SLICES, with older unscanned intervals reported in scan_info.
+
+    A slice is all-or-nothing: if a later page of a slice fails, the flows
+    already collected from that slice are discarded and its advertised
+    total is not counted, so a failed range never also contributes flows
+    or a whole-slice total. If the global flow budget stops the scan
+    before all slices are queried, the older unqueried interval is
+    reported in scan_info["unscanned_ranges"] and incomplete is true.
     """
     flows: list[dict] = []
     total = 0
     truncated = False
     failed_ranges: list[dict] = []
     now = _now_ms()  # one captured end time for every slice and page
+    window_start = now - minutes * 60_000
     slices, unscanned = _window_slices(minutes, now)
-    for start_ms, end_ms in slices:
+    budget_unscanned: tuple[int, int] | None = None
+    for idx, (start_ms, end_ms) in enumerate(slices):
         if len(flows) >= max_flows:
+            if start_ms > window_start:
+                budget_unscanned = (window_start, start_ms)
             break
-        page = 0
+        slice_start_count = len(flows)
         slice_total: int | None = None
+        slice_failed = False
+        page = 0
         while len(flows) < max_flows:
             size = min(MAX_PAGE_SIZE, max_flows - len(flows))
             try:
@@ -218,6 +231,7 @@ async def _scan(client: UnifiClient, minutes: int, filters: dict, max_flows: int
                 failed_ranges.append(
                     {"start_ms": start_ms, "end_ms": end_ms, "error": str(exc.category)}
                 )
+                slice_failed = True
                 break
             data = [f for f in (response.get("data") or []) if isinstance(f, dict)]
             if slice_total is None and isinstance(response.get("total_element_count"), int):
@@ -230,8 +244,22 @@ async def _scan(client: UnifiClient, minutes: int, filters: dict, max_flows: int
                 truncated = True
                 break
             page += 1
+        if slice_failed:
+            # Partial-slice semantics: the slice did not finish paging, so
+            # none of its flows or its advertised total count.
+            del flows[slice_start_count:]
+            continue
         if slice_total is not None:
             total += slice_total
+        if len(flows) >= max_flows and idx + 1 < len(slices):
+            # Budget exhausted: older slices were never queried.
+            if start_ms > window_start:
+                budget_unscanned = (window_start, start_ms)
+            break
+    if budget_unscanned is not None:
+        # Covers the whole older interval, including any 24-slice-cap
+        # remainder, so it replaces the cap-only unscanned list.
+        unscanned = [budget_unscanned]
     return flows[:max_flows], max(total, len(flows)), truncated, _scan_info(
         failed_ranges,
         [{"start_ms": s, "end_ms": e} for s, e in unscanned],
