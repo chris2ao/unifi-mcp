@@ -157,7 +157,7 @@ async def test_pagination_pages_and_cap(mock_client):
     route = respx.post(URL).mock(side_effect=[
         httpx.Response(200, json=page(0)), httpx.Response(200, json=page(1)),
     ])
-    flows, total, truncated = await tf._scan(mock_client, 60, {}, 700)
+    flows, total, truncated, _scan_info = await tf._scan(mock_client, 60, {}, 700)
     assert len(flows) == 700
     assert truncated is True
     assert total == 10000
@@ -169,7 +169,7 @@ async def test_pagination_pages_and_cap(mock_client):
 @pytest.mark.asyncio
 async def test_scan_stops_when_no_next(mock_client):
     route = respx.post(URL).mock(return_value=httpx.Response(200, json=fixture()))
-    flows, total, truncated = await tf._scan(mock_client, 60, {}, 2000)
+    flows, total, truncated, _scan_info = await tf._scan(mock_client, 60, {}, 2000)
     assert (len(flows), total, truncated) == (6, 6, False)
     assert route.call_count == 1
 
@@ -327,3 +327,164 @@ def test_compact_flow_handles_sparse_flow():
 def test_compact_flow_network_out():
     out = tf._compact_flow({"out": {"network_name": "Guest"}})
     assert out["network_out"] == "Guest"
+
+
+# --- Bounded slicing (CLAUD-1329) -------------------------------------------
+
+def test_window_slices_short_window_is_one_slice():
+    slices, unscanned = tf._window_slices(60, NOW)
+    assert slices == [(NOW - 60 * 60_000, NOW)]
+    assert unscanned == []
+
+
+def test_window_slices_long_window_non_overlapping_newest_first_fixed_end():
+    slices, unscanned = tf._window_slices(300, NOW)
+    assert unscanned == []
+    assert len(slices) == 3
+    assert slices[0][1] == NOW  # single captured end time
+    assert [s[1] - s[0] for s in slices] == [120 * 60_000, 120 * 60_000, 60 * 60_000]
+    # Consecutive and non-overlapping: each slice starts where the next ends.
+    for newer, older in zip(slices, slices[1:]):
+        assert newer[0] == older[1]
+    assert slices[-1][0] == NOW - 300 * 60_000
+
+
+def test_window_slices_seven_days_capped_at_24_slices_with_unscanned():
+    slices, unscanned = tf._window_slices(10080, NOW)
+    assert len(slices) == 24
+    assert all(s[1] - s[0] == 120 * 60_000 for s in slices)
+    assert slices[0][1] == NOW
+    assert slices[-1][0] == NOW - 24 * 120 * 60_000
+    assert unscanned == [(NOW - 10080 * 60_000, NOW - 24 * 120 * 60_000)]
+
+
+@pytest.mark.asyncio
+async def test_query_uses_150_second_timeout():
+    seen = {}
+
+    class Stub:
+        async def post(self, path, json=None, timeout=None):
+            seen["timeout"] = timeout
+            seen["body"] = json
+            return {"data": [], "has_next": False}
+
+    await tf._query(Stub(), NOW - 120 * 60_000, NOW, 0, 10, {})
+    assert seen["timeout"] == 150.0
+    assert seen["body"]["timestampFrom"] == NOW - 120 * 60_000
+    assert seen["body"]["timestampTo"] == NOW
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_scan_long_window_pages_each_slice_under_global_cap(mock_client):
+    page = lambda n: {"data": [{"id": f"{n}-{i}", "flow_start_time": i} for i in range(500)],
+                      "total_element_count": 10000, "has_next": True}
+    route = respx.post(URL).mock(side_effect=[
+        httpx.Response(200, json=page(0)), httpx.Response(200, json=page(1)),
+    ])
+    flows, total, truncated, scan = await tf._scan(mock_client, 300, {}, 700)
+    assert len(flows) == 700
+    assert truncated is True
+    assert scan["incomplete"] is True
+    assert scan["unscanned_ranges"] == [
+        {"start_ms": NOW - 300 * 60_000, "end_ms": NOW - 120 * 60_000}
+    ]
+    assert route.call_count == 2  # global cap reached in the newest slice
+    bodies = [body_of(route, i) for i in range(2)]
+    assert all(b["timestampTo"] == NOW for b in bodies)
+    assert all(b["timestampFrom"] == NOW - 120 * 60_000 for b in bodies)
+    assert [b["pageNumber"] for b in bodies] == [0, 1]
+    assert [b["pageSize"] for b in bodies] == [500, 200]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_scan_partial_slice_later_page_error_discards_slice_and_excludes_total(mock_client):
+    route = respx.post(URL).mock(side_effect=[
+        httpx.Response(200, json={
+            "data": [{"id": "partial-1", "flow_start_time": 1},
+                     {"id": "partial-2", "flow_start_time": 2}],
+            "total_element_count": 10, "has_next": True}),
+        httpx.Response(500, text="boom"),
+        httpx.Response(200, json=fixture()),
+    ])
+    flows, total, truncated, scan = await tf._scan(mock_client, 240, {}, 2000)
+    # Partial slice is all-or-nothing: its two collected flows and its
+    # advertised total of 10 are discarded, only the older slice counts.
+    assert [f["id"] for f in flows] == [f["id"] for f in fixture()["data"]]
+    assert total == 6
+    assert scan["incomplete"] is True
+    assert scan["failed_ranges"] == [
+        {"start_ms": NOW - 120 * 60_000, "end_ms": NOW, "error": "CONNECTION_ERROR"}
+    ]
+    assert scan["unscanned_ranges"] == []
+    assert route.call_count == 3
+    assert body_of(route, 1)["pageNumber"] == 1
+    assert body_of(route, 2)["timestampFrom"] == NOW - 240 * 60_000
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_scan_failed_newest_slice_continues_to_older_slice(mock_client):
+    route = respx.post(URL).mock(side_effect=[
+        httpx.Response(500, text="boom"),
+        httpx.Response(200, json=fixture()),
+    ])
+    flows, total, truncated, scan = await tf._scan(mock_client, 240, {}, 2000)
+    assert len(flows) == 6
+    assert scan["incomplete"] is True
+    assert scan["failed_ranges"] == [
+        {"start_ms": NOW - 120 * 60_000, "end_ms": NOW, "error": "CONNECTION_ERROR"}
+    ]
+    assert scan["unscanned_ranges"] == []
+    assert route.call_count == 2
+    assert body_of(route, 1)["timestampFrom"] == NOW - 240 * 60_000
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_traffic_flows_all_slices_failing_reports_incomplete_not_no_flows(mock_client):
+    respx.post(URL).mock(return_value=httpx.Response(500, text="boom"))
+    result = await tf.list_traffic_flows(mock_client, minutes=240, limit=50)
+    assert result["flows"] == []
+    assert result["incomplete"] is True
+    assert len(result["failed_ranges"]) == 2
+    assert "No flows matched" not in result.get("message", "")
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_scan_seven_day_request_capped_and_reports_unscanned(mock_client):
+    route = respx.post(URL).mock(return_value=httpx.Response(
+        200, json={"data": [], "total_element_count": 0, "has_next": False}))
+    flows, total, truncated, scan = await tf._scan(mock_client, 10080, {}, 2000)
+    assert flows == []
+    assert route.call_count == 24
+    bodies = [body_of(route, i) for i in range(route.call_count)]
+    assert all(b["timestampTo"] - b["timestampFrom"] == 120 * 60_000 for b in bodies)
+    assert bodies[0]["timestampTo"] == NOW
+    assert bodies[-1]["timestampFrom"] == NOW - 24 * 120 * 60_000
+    assert scan["incomplete"] is True
+    assert scan["unscanned_ranges"] == [
+        {"start_ms": NOW - 10080 * 60_000, "end_ms": NOW - 24 * 120 * 60_000}
+    ]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_scan_non_recoverable_error_propagates(mock_client):
+    route = respx.post(URL).mock(return_value=httpx.Response(401, text="unauthorized"))
+    with pytest.raises(Exception) as excinfo:
+        await tf._scan(mock_client, 240, {}, 2000)
+    assert "AUTH_ERROR" in str(excinfo.value)
+    assert route.call_count == 1
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_traffic_flows_short_window_incomplete_false(mock_client):
+    respx.post(URL).mock(return_value=httpx.Response(200, json=fixture()))
+    result = await tf.list_traffic_flows(mock_client, minutes=60, limit=50)
+    assert result["incomplete"] is False
+    assert result["failed_ranges"] == []
+    assert result["unscanned_ranges"] == []
