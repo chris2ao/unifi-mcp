@@ -488,3 +488,89 @@ async def test_list_traffic_flows_short_window_incomplete_false(mock_client):
     assert result["incomplete"] is False
     assert result["failed_ranges"] == []
     assert result["unscanned_ranges"] == []
+
+
+# --- destination_ip / region filters (CLAUD-1353) ---------------------------
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_traffic_flows_destination_ip_and_regions_sent(mock_client):
+    route = respx.post(URL).mock(return_value=httpx.Response(200, json=fixture()))
+    await tf.list_traffic_flows(
+        mock_client,
+        destination_ip="203.0.113.10",
+        destination_region=["US", " US ", "DE"],
+        source_region=["NL"],
+    )
+    body = body_of(route)
+    assert body["destination_ip"] == ["203.0.113.10"]
+    assert body["destination_region"] == ["US", "DE"]
+    assert body["source_region"] == ["NL"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_traffic_flows_destination_ip_list_normalized(mock_client):
+    route = respx.post(URL).mock(return_value=httpx.Response(200, json=fixture()))
+    await tf.list_traffic_flows(
+        mock_client,
+        destination_ip=["2001:0DB8:0000:0000:0000:0000:0000:0001", "203.0.113.10", "203.0.113.10"],
+    )
+    assert body_of(route)["destination_ip"] == ["2001:db8::1", "203.0.113.10"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_traffic_flows_destination_region_single_string(mock_client):
+    route = respx.post(URL).mock(return_value=httpx.Response(200, json=fixture()))
+    await tf.list_traffic_flows(mock_client, destination_region="US")
+    assert body_of(route)["destination_region"] == ["US"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_traffic_flows_combined_with_existing_filters(mock_client):
+    route = respx.post(URL).mock(return_value=httpx.Response(200, json=fixture()))
+    await tf.list_traffic_flows(
+        mock_client, direction="outgoing", destination_ip="203.0.113.10",
+        source_region=["US"],
+    )
+    body = body_of(route)
+    assert body["direction"] == ["outgoing"]
+    assert body["destination_ip"] == ["203.0.113.10"]
+    assert body["source_region"] == ["US"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_list_traffic_flows_no_destination_or_region_keys_by_default(mock_client):
+    route = respx.post(URL).mock(return_value=httpx.Response(200, json=fixture()))
+    await tf.list_traffic_flows(mock_client)
+    assert not {"destination_ip", "destination_region", "source_region"} & set(body_of(route))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs", [
+    {"destination_ip": "not-an-ip"},
+    {"destination_ip": ""},
+    {"destination_ip": "  "},
+    {"destination_ip": ["203.0.113.10", "nope"]},
+    {"destination_ip": []},
+    {"destination_ip": 123},
+    {"destination_ip": ["203.0.113.10"] * 21},
+    {"destination_region": []},
+    {"destination_region": [""]},
+    {"destination_region": ["   "]},
+    {"destination_region": ["US", 42]},
+    {"destination_region": ["US"] * 21},
+    {"destination_region": ["x" * 65]},
+    {"source_region": []},
+    {"source_region": [""]},
+    {"source_region": ["US"] * 21},
+    {"source_region": 42},
+])
+async def test_list_traffic_flows_destination_region_validation(mock_client, kwargs):
+    # No route is registered: a validation error must return before any request.
+    result = await tf.list_traffic_flows(mock_client, **kwargs)
+    assert result["error"] is True
+    assert result["category"] == "VALIDATION_ERROR"

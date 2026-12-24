@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-24
+
+`list_traffic_flows` can now be narrowed by destination IP and by region, so a flow search for one host or one region no longer needs free-text matching. Tool count is unchanged (231 in total with everything loaded).
+
+### Added
+
+- `list_traffic_flows` accepts `destination_ip` (one IP address or up to 20, IPv4 or IPv6, normalized to canonical form and deduplicated), `destination_region` and `source_region` (one region or up to 20, stripped and deduplicated), sent under those exact console keys. Invalid IPs and empty, oversized or non-string region values are rejected before any request, so an invalid filter makes no console call. Existing filters, the default request body, pagination and incomplete-scan reporting are unchanged.
+
+### Notes
+
+- Migration: none. The new parameters are optional; calls without them behave as before.
+- Tested with mocked console replies (offline `respx` harness): valid destination IP and region values alone and combined with existing filters, IPv6 normalization and deduplication, single-string region, absence of the new keys by default, and invalid IP, empty, oversized and non-string region inputs making no request. No live console was called for this release.
+
 ## [0.13.2] - 2026-12-23
 
 Long traffic-flow windows no longer time out as one request: the scan is split into bounded slices and a failed slice no longer loses the whole window. Tool count is unchanged (231 in total with everything loaded).
@@ -421,6 +434,7 @@ This release was driven by a real-world incident on 2026-04-18 where an offline 
 - Lazy per-product tool loading to keep the initial tool list small.
 - Claude Code plugin bundle with installation guide, setup instructions, and API reference.
 
+[0.14.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.14.0
 [0.13.2]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.2
 [0.13.1]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.1
 [0.13.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.0
