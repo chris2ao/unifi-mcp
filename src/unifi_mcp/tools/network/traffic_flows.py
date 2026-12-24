@@ -18,7 +18,7 @@ filters, all lists of strings except search_text:
 - action: allowed | blocked
 - risk: low | medium | high
 - source_ip, destination_ip, source_mac, destination_mac, destination_domain
-  (also lists)
+  (also lists), destination_region, source_region (lists)
 
 Volumes are large (10,000+ flows per hour; the console caps totals at 10,000),
 so every tool caps the time window (7 days), page size (500) and pages
@@ -63,6 +63,9 @@ TALKER_KEYS = ("source", "destination", "service", "domain")
 _PROTOCOL_RE = re.compile(r"[A-Za-z0-9_]{1,20}")
 _SERVICE_RE = re.compile(r"[A-Z0-9_]{1,40}")
 MAX_PORTS = 20
+MAX_DESTINATION_IPS = 20
+MAX_REGIONS = 20
+MAX_REGION_LENGTH = 64
 
 
 def _now_ms() -> int:
@@ -139,6 +142,43 @@ def _match_filters(
                 "service must be one console service name such as NTP, DNS or HTTPS."
             )
         body["service"] = [name]
+    return body, None
+
+
+def _destination_filters(
+    destination_ip: Any, destination_region: Any, source_region: Any,
+) -> tuple[dict, dict | None]:
+    """Validate destination_ip and region filters; return the body fragment."""
+    body: dict[str, Any] = {}
+    if destination_ip is not None:
+        values = destination_ip if isinstance(destination_ip, list) else [destination_ip]
+        if not values or len(values) > MAX_DESTINATION_IPS:
+            return {}, validation_error(
+                f"destination_ip takes 1 to {MAX_DESTINATION_IPS} IP addresses."
+            )
+        normalized: list[str] = []
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                return {}, validation_error("destination_ip must be an IP address or a list of IP addresses.")
+            try:
+                normalized.append(str(ipaddress.ip_address(value.strip())))
+            except ValueError:
+                return {}, validation_error(f"destination_ip is not a valid IP address: {value!r}.")
+        body["destination_ip"] = list(dict.fromkeys(normalized))
+    for value, field in ((destination_region, "destination_region"), (source_region, "source_region")):
+        if value is None:
+            continue
+        values = value if isinstance(value, list) else [value]
+        if not values or len(values) > MAX_REGIONS:
+            return {}, validation_error(f"{field} takes 1 to {MAX_REGIONS} regions.")
+        normalized_regions: list[str] = []
+        for region in values:
+            if not isinstance(region, str) or not region.strip() or len(region.strip()) > MAX_REGION_LENGTH:
+                return {}, validation_error(
+                    f"{field} must be a non-empty region of at most {MAX_REGION_LENGTH} characters."
+                )
+            normalized_regions.append(region.strip())
+        body[field] = list(dict.fromkeys(normalized_regions))
     return body, None
 
 
@@ -351,6 +391,9 @@ async def list_traffic_flows(
     source_port: int | list[int] | None = None,
     destination_port: int | list[int] | None = None,
     service: str | None = None,
+    destination_ip: str | list[str] | None = None,
+    destination_region: str | list[str] | None = None,
+    source_region: str | list[str] | None = None,
 ) -> dict:
     """List recent network traffic flows (per-connection records), sorted newest first.
 
@@ -364,7 +407,10 @@ async def list_traffic_flows(
     IPs, device names and domains; it does not match service names),
     source_port / destination_port (a port or a list of up to 20, matched as
     any of them; no ranges), service (a console service name such as NTP,
-    DNS or HTTPS). Each flow is compact with bytes_*, source and destination.
+    DNS or HTTPS), destination_ip (an IP address or up to 20 IP addresses,
+    IPv4 or IPv6), destination_region and source_region (a region or up to
+    20 regions, matched as any of them). Each flow is compact with bytes_*,
+    source and destination.
 
     The console can write flows to its log well after they happen, so an
     empty recent window does not prove no traffic: widen `minutes` to check.
@@ -372,9 +418,10 @@ async def list_traffic_flows(
     err = _check_window_limit(minutes, limit)
     filters, ferr = _validate_filters(direction, protocol, action, risk, search)
     match, merr = _match_filters(source_port, destination_port, service)
-    if err or ferr or merr:
-        return err or ferr or merr
-    filters = {**filters, **match}
+    dest, derr = _destination_filters(destination_ip, destination_region, source_region)
+    if err or ferr or merr or derr:
+        return err or ferr or merr or derr
+    filters = {**filters, **match, **dest}
     flows, total, _, scan = await _scan(client, minutes, filters, limit)
     return _flows_result(flows, total, minutes, limit, scan=scan)
 
