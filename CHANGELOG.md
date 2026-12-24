@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-23
+
+Long traffic-flow windows no longer time out as one request: the scan is split into bounded slices and a failed slice no longer loses the whole window. Tool count is unchanged (231 in total with everything loaded).
+
+### Fixed
+
+- Traffic-flow reads (`list_traffic_flows`, `get_top_talkers`, `filter_flows_by_app`, `filter_flows_by_client`, `get_blocked_flows`, `get_flow_summary`) now query consecutive, non-overlapping slices of at most 120 minutes, newest first, from a single captured end time, with a 150-second per-request timeout. Slices are capped at 24, so a 7-day request scans at most the newest 48 hours and reports the older interval in `unscanned_ranges`. A slice that times out or returns a connection or rate-limit error is recorded in `failed_ranges` (with an error category) and the scan continues; other errors still propagate. Results now always include `incomplete`, `failed_ranges` and `unscanned_ranges`, and an incomplete scan never reports "No flows matched". `total_matching` / `total_flows_in_window` sums the per-slice totals, so it is a lower bound when a slice failed or was not scanned.
+
+### Notes
+
+- Migration: none. Short windows (120 minutes or less) behave as before, with one request. A long-window result may be a sample of the newest slices only, and `incomplete: true` means part of the window was not seen.
+- Tested with mocked console replies (offline `respx` harness), including non-overlapping slices, the 24-slice cap on a 7-day request, a failed slice with later successful data, and all slices failing.
+
 ## [0.13.1] - 2026-12-19
 
 A change that meets the console's rate limit is sent once and no longer repeated automatically. Tool count is unchanged (231 in total with everything loaded).
@@ -408,6 +421,7 @@ This release was driven by a real-world incident on 2026-04-18 where an offline 
 - Lazy per-product tool loading to keep the initial tool list small.
 - Claude Code plugin bundle with installation guide, setup instructions, and API reference.
 
+[0.13.2]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.2
 [0.13.1]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.1
 [0.13.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.13.0
 [0.12.0]: https://github.com/chris2ao/unifi-mcp/releases/tag/v0.12.0

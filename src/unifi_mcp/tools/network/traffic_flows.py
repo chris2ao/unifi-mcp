@@ -22,7 +22,11 @@ filters, all lists of strings except search_text:
 
 Volumes are large (10,000+ flows per hour; the console caps totals at 10,000),
 so every tool caps the time window (7 days), page size (500) and pages
-scanned. Flows come back unordered, so aggregate tools sample the first
+scanned. Long windows are scanned in consecutive, non-overlapping slices of
+at most 120 minutes, newest first, from one captured end time, with a
+150-second per-request timeout and at most 24 slices; older unscanned
+intervals and failed slices are reported as incomplete instead of failing
+the whole call. Flows come back unordered, so aggregate tools sample the first
 ``max_flows`` flows and report ``truncated`` when more existed.
 """
 
@@ -33,6 +37,7 @@ from collections import Counter
 from typing import Any
 
 from unifi_mcp.auth.client import UnifiClient
+from unifi_mcp.errors import ErrorCategory, UnifiError
 from unifi_mcp.validation import (
     check_enum,
     check_range,
@@ -47,6 +52,10 @@ FLOWS_PATH = "/proxy/network/v2/api/site/{site}/traffic-flows"
 MAX_PAGE_SIZE = 500
 MAX_WINDOW_MINUTES = 7 * 24 * 60
 MAX_SCAN_FLOWS = 5000
+MAX_SLICE_MINUTES = 120
+MAX_SLICES = 24
+FLOW_REQUEST_TIMEOUT = 150.0
+_RECOVERABLE_ERRORS = {ErrorCategory.CONNECTION_ERROR, ErrorCategory.RATE_LIMITED}
 DIRECTIONS = ("local", "outgoing", "incoming")
 ACTIONS = ("allowed", "blocked")
 RISKS = ("low", "medium", "high")
@@ -133,38 +142,100 @@ def _match_filters(
     return body, None
 
 
+def _window_slices(minutes: int, end_ms: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Split ``[end_ms - minutes, end_ms]`` into slices of at most
+    MAX_SLICE_MINUTES, newest first, consecutive and non-overlapping.
+
+    At most MAX_SLICES are returned. Any older remainder that would need
+    more slices is returned as unscanned ranges (at most one range).
+    """
+    start_ms = end_ms - minutes * 60_000
+    slices: list[tuple[int, int]] = []
+    cursor = end_ms
+    while cursor > start_ms and len(slices) < MAX_SLICES:
+        slice_start = max(start_ms, cursor - MAX_SLICE_MINUTES * 60_000)
+        slices.append((slice_start, cursor))
+        cursor = slice_start
+    unscanned: list[tuple[int, int]] = []
+    if cursor > start_ms:
+        unscanned = [(start_ms, cursor)]
+    return slices, unscanned
+
+
+def _scan_info(failed_ranges: list[dict], unscanned_ranges: list[dict]) -> dict:
+    return {
+        "incomplete": bool(failed_ranges or unscanned_ranges),
+        "failed_ranges": failed_ranges,
+        "unscanned_ranges": unscanned_ranges,
+    }
+
+
+def _merge_scan(a: dict, b: dict) -> dict:
+    return _scan_info(a["failed_ranges"] + b["failed_ranges"],
+                      a["unscanned_ranges"] + b["unscanned_ranges"])
+
+
 async def _query(
-    client: UnifiClient, minutes: int, page: int, page_size: int, filters: dict, now: int,
+    client: UnifiClient, start_ms: int, end_ms: int, page: int, page_size: int, filters: dict,
 ) -> dict:
     body = {
         **filters,
-        "timestampFrom": now - minutes * 60_000,
-        "timestampTo": now,
+        "timestampFrom": start_ms,
+        "timestampTo": end_ms,
         "pageNumber": page,
         "pageSize": page_size,
     }
-    response = await client.post(FLOWS_PATH, json=body)
+    response = await client.post(FLOWS_PATH, json=body, timeout=FLOW_REQUEST_TIMEOUT)
     return response if isinstance(response, dict) else {"data": response or []}
 
 
-async def _scan(client: UnifiClient, minutes: int, filters: dict, max_flows: int) -> tuple[list[dict], int, bool]:
-    """Page through results until max_flows collected. Returns (flows, total, truncated)."""
+async def _scan(client: UnifiClient, minutes: int, filters: dict, max_flows: int) -> tuple[list[dict], int, bool, dict]:
+    """Page through results slice by slice (newest first) until max_flows
+    collected. Returns (flows, total, truncated, scan_info). A slice that
+    times out or returns a connection/rate-limit error is recorded in
+    scan_info["failed_ranges"] and the scan continues with the next slice;
+    other errors propagate. Windows over 120 minutes are split, capped at
+    MAX_SLICES, with older unscanned intervals reported in scan_info.
+    """
     flows: list[dict] = []
     total = 0
-    page = 0
-    has_next = False
-    now = _now_ms()  # one window for every page, so page offsets stay consistent
-    while len(flows) < max_flows:
-        size = min(MAX_PAGE_SIZE, max_flows - len(flows))
-        response = await _query(client, minutes, page, size, filters, now)
-        data = [f for f in (response.get("data") or []) if isinstance(f, dict)]
-        total = response.get("total_element_count", total) or total
-        flows.extend(data)
-        has_next = bool(response.get("has_next")) and bool(data)
-        if not has_next:
+    truncated = False
+    failed_ranges: list[dict] = []
+    now = _now_ms()  # one captured end time for every slice and page
+    slices, unscanned = _window_slices(minutes, now)
+    for start_ms, end_ms in slices:
+        if len(flows) >= max_flows:
             break
-        page += 1
-    return flows[:max_flows], max(total, len(flows)), has_next
+        page = 0
+        slice_total: int | None = None
+        while len(flows) < max_flows:
+            size = min(MAX_PAGE_SIZE, max_flows - len(flows))
+            try:
+                response = await _query(client, start_ms, end_ms, page, size, filters)
+            except UnifiError as exc:
+                if exc.category not in _RECOVERABLE_ERRORS:
+                    raise
+                failed_ranges.append(
+                    {"start_ms": start_ms, "end_ms": end_ms, "error": str(exc.category)}
+                )
+                break
+            data = [f for f in (response.get("data") or []) if isinstance(f, dict)]
+            if slice_total is None and isinstance(response.get("total_element_count"), int):
+                slice_total = response["total_element_count"]
+            flows.extend(data)
+            has_next = bool(response.get("has_next")) and bool(data)
+            if not has_next:
+                break
+            if len(flows) >= max_flows:
+                truncated = True
+                break
+            page += 1
+        if slice_total is not None:
+            total += slice_total
+    return flows[:max_flows], max(total, len(flows)), truncated, _scan_info(
+        failed_ranges,
+        [{"start_ms": s, "end_ms": e} for s, e in unscanned],
+    )
 
 
 def _compact_flow(f: dict) -> dict:
@@ -207,7 +278,7 @@ def _by_recent(flows: list[dict]) -> list[dict]:
     return sorted(flows, key=lambda f: f.get("flow_start_time") or 0, reverse=True)
 
 
-def _flows_result(flows: list[dict], total: int, minutes: int, limit: int, **extra: Any) -> dict:
+def _flows_result(flows: list[dict], total: int, minutes: int, limit: int, scan: dict | None = None, **extra: Any) -> dict:
     shown = [_compact_flow(f) for f in _by_recent(flows)[:limit]]
     result = {
         "window_minutes": minutes,
@@ -216,10 +287,20 @@ def _flows_result(flows: list[dict], total: int, minutes: int, limit: int, **ext
         "flows": shown,
         **extra,
     }
+    if scan is not None:
+        result["incomplete"] = scan["incomplete"]
+        result["failed_ranges"] = scan["failed_ranges"]
+        result["unscanned_ranges"] = scan["unscanned_ranges"]
     if total >= 10_000:
         result["note"] = "The console caps flow totals at 10,000, so total_matching may be a lower bound."
     if not shown:
-        result["message"] = "No flows matched in this time window."
+        if scan is not None and scan["incomplete"]:
+            result["message"] = (
+                "No flows returned, but the scan was incomplete: some time ranges "
+                "failed or were not scanned (see failed_ranges and unscanned_ranges)."
+            )
+        else:
+            result["message"] = "No flows matched in this time window."
     return result
 
 
@@ -266,8 +347,8 @@ async def list_traffic_flows(
     if err or ferr or merr:
         return err or ferr or merr
     filters = {**filters, **match}
-    flows, total, _ = await _scan(client, minutes, filters, limit)
-    return _flows_result(flows, total, minutes, limit)
+    flows, total, _, scan = await _scan(client, minutes, filters, limit)
+    return _flows_result(flows, total, minutes, limit, scan=scan)
 
 
 def _talker_keys(flow: dict, by: str) -> list[tuple[str, str]]:
@@ -323,17 +404,26 @@ async def get_top_talkers(
     )
     if err:
         return err
-    flows, total, truncated = await _scan(client, minutes, {}, max_flows)
+    flows, total, truncated, scan = await _scan(client, minutes, {}, max_flows)
     rows = _aggregate(flows, by)
-    return {
+    result = {
         "by": by,
         "window_minutes": minutes,
         "flows_scanned": len(flows),
         "total_flows_in_window": total,
         "truncated": truncated,
         "top": rows[:limit],
-        **({"message": "No flows in this time window."} if not flows else {}),
+        "incomplete": scan["incomplete"],
+        "failed_ranges": scan["failed_ranges"],
+        "unscanned_ranges": scan["unscanned_ranges"],
     }
+    if not flows:
+        result["message"] = (
+            "No flows returned, but the scan was incomplete: some time ranges "
+            "failed or were not scanned (see failed_ranges and unscanned_ranges)."
+            if scan["incomplete"] else "No flows in this time window."
+        )
+    return result
 
 
 async def filter_flows_by_app(
@@ -350,8 +440,8 @@ async def filter_flows_by_app(
     filters, ferr = _validate_filters(None, None, None, None, app_name)
     if err or ferr:
         return err or ferr
-    flows, total, _ = await _scan(client, minutes, filters, limit)
-    return _flows_result(flows, total, minutes, limit, app_name=app_name)
+    flows, total, _, scan = await _scan(client, minutes, filters, limit)
+    return _flows_result(flows, total, minutes, limit, scan=scan, app_name=app_name)
 
 
 def _client_filters(client_ip: str | None, client_mac: str | None) -> tuple[list[dict], dict | None]:
@@ -394,13 +484,15 @@ async def filter_flows_by_client(
         return err or cerr
     merged: dict[str, dict] = {}
     total = 0
+    combined_scan = _scan_info([], [])
     for body in bodies:
-        flows, count, _ = await _scan(client, minutes, body, limit)
+        flows, count, _, scan = await _scan(client, minutes, body, limit)
         total += count
+        combined_scan = _merge_scan(combined_scan, scan)
         for i, f in enumerate(flows):
             merged.setdefault(f.get("id") or f"{len(merged)}-{i}", f)
     target = {"client_ip": client_ip, "client_mac": client_mac}
-    return _flows_result(list(merged.values()), total, minutes, limit, client=target)
+    return _flows_result(list(merged.values()), total, minutes, limit, scan=combined_scan, client=target)
 
 
 async def get_blocked_flows(client: UnifiClient, minutes: int = 60, limit: int = 50) -> dict:
@@ -412,8 +504,8 @@ async def get_blocked_flows(client: UnifiClient, minutes: int = 60, limit: int =
     err = _check_window_limit(minutes, limit)
     if err:
         return err
-    flows, total, _ = await _scan(client, minutes, {"action": ["blocked"]}, limit)
-    return _flows_result(flows, total, minutes, limit)
+    flows, total, _, scan = await _scan(client, minutes, {"action": ["blocked"]}, limit)
+    return _flows_result(flows, total, minutes, limit, scan=scan)
 
 
 async def get_flow_summary(client: UnifiClient, minutes: int = 60) -> dict:
@@ -427,13 +519,16 @@ async def get_flow_summary(client: UnifiClient, minutes: int = 60) -> dict:
     err = _check_int(minutes, 1, MAX_WINDOW_MINUTES, "minutes")
     if err:
         return err
-    flows, total, truncated = await _scan(client, minutes, {}, 2000)
+    flows, total, truncated, scan = await _scan(client, minutes, {}, 2000)
     services = Counter(f.get("service") or "OTHER" for f in flows)
     return {
         "window_minutes": minutes,
         "flows_scanned": len(flows),
         "total_flows_in_window": total,
         "truncated": truncated,
+        "incomplete": scan["incomplete"],
+        "failed_ranges": scan["failed_ranges"],
+        "unscanned_ranges": scan["unscanned_ranges"],
         "bytes_total": sum((f.get("traffic_data") or {}).get("bytes_total", 0) or 0 for f in flows),
         "by_action": dict(Counter(f.get("action") or "unknown" for f in flows)),
         "by_risk": dict(Counter(f.get("risk") or "unknown" for f in flows)),

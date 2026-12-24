@@ -1004,7 +1004,7 @@ Get the port table for a specific device (switches, gateways).
 
 Module: `tools/network/traffic_flows.py`
 
-Uses the v2 query endpoint `POST /proxy/network/v2/api/site/{site}/traffic-flows` (verified on Network 10.6.106; GET is 405). Flows are large (10,000+ per hour) and come back unordered, so tools cap the window at 7 days, the page size at 500 and the scan at 5,000 flows, and report `truncated` when more existed. The console caps `total_matching` at 10,000. Every tool returns a dict envelope (`window_minutes`, `total_matching`, `returned`, `flows`), not a bare list. Group: `insights`.
+Uses the v2 query endpoint `POST /proxy/network/v2/api/site/{site}/traffic-flows` (verified on Network 10.6.106; GET is 405). Flows are large (10,000+ per hour) and come back unordered, so tools cap the window at 7 days, the page size at 500 and the scan at 5,000 flows, and report `truncated` when more existed. The console caps `total_matching` at 10,000. Long windows are scanned in consecutive, non-overlapping slices of at most 120 minutes, newest first, from one captured end time, with a 150-second per-request timeout and at most 24 slices (so a 7-day request scans at most the newest 48 hours). A slice that times out or returns a connection or rate-limit error does not fail the call: the scan continues with the next slice and the result reports `incomplete: true` with `failed_ranges` (epoch-ms `start_ms`/`end_ms` plus an error category) and `unscanned_ranges` for older intervals past the slice cap. An incomplete scan never reports "No flows matched". Every tool returns a dict envelope (`window_minutes`, `total_matching`, `returned`, `flows`), not a bare list. Group: `insights`.
 
 ### list_traffic_flows
 
